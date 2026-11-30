@@ -27,8 +27,10 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.ExifInterface
+import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.os.Process
 import android.provider.MediaStore
 import android.text.InputFilter
 import android.text.InputType
@@ -77,13 +79,17 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Observer
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.Random
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -96,7 +102,12 @@ import kotlin.math.sqrt
 
 private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
-private const val MAX_PENDING = 8
+
+// photos waiting for or going through processing; beyond this the shutter asks you to wait
+private const val MAX_PENDING = 12
+
+// photos the camera itself is still taking; extra taps are ignored with a faint tick
+private const val MAX_IN_FLIGHT = 3
 
 // true = best image quality (slightly slower capture), false = fastest capture
 private const val CAPTURE_MAX_QUALITY = true
@@ -106,6 +117,9 @@ private const val SETTINGS_DP = 276
 
 private val TEAL = Color.parseColor("#3FA79D")
 private val GRAY = Color.parseColor("#3A3A3A")
+
+// names of photo files currently queued or being processed (shared, so a restarted screen never repeats a job)
+private val activeJobs: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
 // one set of slider values: exposure, contrast, saturation, warmth, grain, grain size
 private class St(
@@ -245,14 +259,24 @@ class MainActivity : ComponentActivity() {
     )
     private fun cur() = sts[mode]
 
-    // capture callbacks run on one thread, processing on another, pixel work on a pool
+    // photo pipeline: capture callbacks -> disk queue -> one photo at a time -> low-priority pixel threads
+    private fun lowPriority(name: String) = ThreadFactory { r ->
+        Thread({
+            Process.setThreadPriority(6)
+            r.run()
+        }, name)
+    }
+
     private val worker = Executors.newSingleThreadExecutor()
-    private val processor = Executors.newSingleThreadExecutor()
+    private val processor = Executors.newSingleThreadExecutor(lowPriority("tbt-proc"))
     private val pixelPool = Executors.newFixedThreadPool(
-        Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 4), lowPriority("tbt-px")
     )
+    private val rowBuf = ThreadLocal<IntArray>()
     private val pending = AtomicInteger(0)
+    private val inFlight = AtomicInteger(0)
     private val seqCounter = AtomicInteger(0)
+    private lateinit var pendDir: File
 
     private val bars = HashMap<String, SeekBar>()
     private val rows = HashMap<String, View>()
@@ -335,6 +359,10 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
+
+        // photos wait here (on disk, not in memory) until they have been processed
+        pendDir = File(cacheDir, "pending")
+        pendDir.mkdirs()
 
         prefs = getSharedPreferences("mono", Context.MODE_PRIVATE)
         for (i in 0 until 10) {
@@ -709,6 +737,9 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, backCb)
 
         setMode(mode)
+
+        // finish any photos left over from the last time the app was closed
+        recoverPending()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
@@ -1513,15 +1544,27 @@ class MainActivity : ComponentActivity() {
         return null
     }
 
-    // ---------- capture ----------
+    // ---------- capture and the photo pipeline ----------
+
+    // name of a queued photo file; it carries the look so an unfinished photo can be resumed later
+    private fun jobName(seq: Int, look: Look, rot: Int): String =
+        "${System.currentTimeMillis()}-${seq}_${if (look.color) 1 else 0}_${look.ct}_${look.sat}_" +
+            "${look.warm}_${look.grain}_${look.size}_${rot}.jpg"
 
     private fun shoot() {
         val ic = imageCapture ?: return
+        if (inFlight.get() >= MAX_IN_FLIGHT) {
+            // the camera is still busy with earlier shots: a faint tick, no new capture
+            (if (stealth) stealthFrame else shutterBtn)
+                .performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            return
+        }
         if (pending.get() >= MAX_PENDING) {
             toast("Catching up, one moment")
             return
         }
         pending.incrementAndGet()
+        inFlight.incrementAndGet()
         updateBusyUi()
         val seq = seqCounter.incrementAndGet()
         val s = cur()
@@ -1554,6 +1597,7 @@ class MainActivity : ComponentActivity() {
 
         ic.takePicture(worker, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
+                inFlight.decrementAndGet()
                 var raw: ByteArray? = null
                 var rot = 0
                 try {
@@ -1574,20 +1618,45 @@ class MainActivity : ComponentActivity() {
                     updateBusyUi()
                     return
                 }
-                val mx = uprightMatrix(data, rot)
+
+                // park the photo on disk at once: waiting photos then cost no memory and survive a crash
+                val f = File(pendDir, jobName(seq, look, rot))
+                val saved = try {
+                    f.writeBytes(data)
+                    true
+                } catch (t: Throwable) {
+                    false
+                }
                 try {
-                    quickThumb(data, Matrix(mx), look)
+                    quickThumb(data, Matrix(uprightMatrix(data, rot)), look)
                 } catch (t: Throwable) {
                 }
-                processor.execute { process(data, mx, look, seq) }
+                // only keep the bytes in memory if the disk write failed
+                val mem: ByteArray? = if (saved) null else data
+                activeJobs.add(f.name)
+                processor.execute { runJob(f, seq, mem) }
             }
 
             override fun onError(exception: ImageCaptureException) {
+                inFlight.decrementAndGet()
                 pending.decrementAndGet()
                 updateBusyUi()
                 runOnUiThread { toast("Capture failed: ${exception.message}") }
             }
         })
+    }
+
+    // photos left in the queue folder (the app was closed or crashed): process them now
+    private fun recoverPending() {
+        val files = pendDir.listFiles()?.filter { it.name.endsWith(".jpg") }?.sortedBy { it.name } ?: return
+        var any = false
+        for (f in files) {
+            if (!activeJobs.add(f.name)) continue
+            pending.incrementAndGet()
+            any = true
+            processor.execute { runJob(f, -1, null) }
+        }
+        if (any) updateBusyUi()
     }
 
     // fast, small preview of the shot, shown as soon as it is captured
@@ -1600,33 +1669,64 @@ class MainActivity : ComponentActivity() {
         runOnUiThread { thumb.setImageBitmap(out) }
     }
 
-    // full-resolution processing and saving, one photo at a time in the background
-    private fun process(bytes: ByteArray, mx: Matrix, look: Look, seq: Int) {
+    // one queued photo: read it back, process it, save it, clean up
+    private fun runJob(f: File, seq: Int, mem: ByteArray?) {
         try {
-            var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?: throw IllegalStateException("could not decode photo")
-            if (!mx.isIdentity) {
-                val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, mx, true)
-                bmp.recycle()
-                bmp = r
-            }
-            val out = develop(bmp, look)
-            bmp.recycle()
-            save(out, seq, look.color)
-            out.recycle()
+            val p = f.name.removeSuffix(".jpg").split("_")
+            val look = Look(
+                p[1] == "1", p[2].toFloat(), p[3].toFloat(),
+                p[4].toFloat(), p[5].toFloat(), p[6].toFloat()
+            )
+            val rot = p[7].toInt()
+            val bytes = mem ?: f.readBytes()
+            process(bytes, rot, look, seq)
         } catch (t: Throwable) {
-            runOnUiThread { toast("Could not save photo: ${t.message}") }
+            runOnUiThread { toast("Could not process a photo") }
         } finally {
+            f.delete()
+            activeJobs.remove(f.name)
             pending.decrementAndGet()
             updateBusyUi()
         }
     }
 
-    // full-resolution look (black and white or color), contrast and grain, on several cores
-    private fun develop(src: Bitmap, look: Look): Bitmap {
-        val w = src.width
-        val h = src.height
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    // full-resolution processing; if anything goes wrong the unprocessed original is saved instead
+    private fun process(bytes: ByteArray, rot: Int, look: Look, seq: Int) {
+        var dec: Bitmap? = null
+        var fin: Bitmap? = null
+        try {
+            val o = BitmapFactory.Options()
+            o.inMutable = true
+            o.inPreferredConfig = Bitmap.Config.ARGB_8888
+            val b = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+                ?: throw IllegalStateException("could not decode photo")
+            dec = b
+            develop(b, look)
+            val mx = uprightMatrix(bytes, rot)
+            if (mx.isIdentity) {
+                fin = b
+            } else {
+                fin = Bitmap.createBitmap(b, 0, 0, b.width, b.height, mx, true)
+                b.recycle()
+                dec = null
+            }
+            save(fin, seq, look.color)
+        } catch (t: Throwable) {
+            try {
+                saveOriginal(bytes)
+            } catch (e: Throwable) {
+                runOnUiThread { toast("Could not save photo: ${t.message}") }
+            }
+        } finally {
+            dec?.recycle()
+            if (fin !== dec) fin?.recycle()
+        }
+    }
+
+    // applies the look directly to the decoded photo (no second full-size copy), on a few low-priority threads
+    private fun develop(bmp: Bitmap, look: Look) {
+        val w = bmp.width
+        val h = bmp.height
         val ct = look.ct
         val sat = look.sat
         val rGain = (1f + 0.25f * look.warm) * ct
@@ -1634,6 +1734,7 @@ class MainActivity : ComponentActivity() {
         val bGain = (1f - 0.25f * look.warm) * ct
         val t = 128f * (1f - ct)
         val amp = look.grain * 80f
+        val an = amp / 128f
         val cell = max(1, (look.size * w / 1000f).roundToInt())
         val gw = (w + cell - 1) / cell
         val gh = (h + cell - 1) / cell
@@ -1644,6 +1745,13 @@ class MainActivity : ComponentActivity() {
                 noise[i] = ((r.nextInt(256) + r.nextInt(256) + r.nextInt(256)) / 3 - 128).toByte()
             }
         }
+        val colIdx = IntArray(w) { it / cell }
+
+        // black and white fast path: same result as the general path, using lookup tables
+        val gray = sat == 0f && look.warm == 0f
+        val v0 = FloatArray(256) { (it - 128) * ct + 128f }
+        val md = FloatArray(256) { (1f - abs(v0[it] - 128f) / 170f).coerceIn(0.25f, 1f) }
+
         val rows = 128
         val jobs = ArrayList<Future<*>>()
         var start = 0
@@ -1651,57 +1759,89 @@ class MainActivity : ComponentActivity() {
             val y0 = start
             val n = min(rows, h - y0)
             jobs.add(pixelPool.submit {
-                val px = IntArray(w * n)
-                src.getPixels(px, 0, w, 0, y0, w, n)
+                var px = rowBuf.get()
+                if (px == null || px.size < w * n) {
+                    px = IntArray(w * n)
+                    rowBuf.set(px)
+                }
+                bmp.getPixels(px, 0, w, 0, y0, w, n)
                 for (j in 0 until n) {
                     val gy = ((y0 + j) / cell) * gw
                     val base = j * w
-                    for (x in 0 until w) {
-                        val p = px[base + x]
-                        val r = (p shr 16) and 255
-                        val g = (p shr 8) and 255
-                        val b = p and 255
-                        val l = (r * 77 + g * 150 + b * 29) shr 8
-                        var rr = (l + (r - l) * sat) * rGain + t
-                        var gg = (l + (g - l) * sat) * gGain + t
-                        var bb = (l + (b - l) * sat) * bGain + t
-                        if (amp > 0f) {
-                            val ll = 0.299f * rr + 0.587f * gg + 0.114f * bb
-                            val mid = (1f - abs(ll - 128f) / 170f).coerceIn(0.25f, 1f)
-                            val nz = noise[gy + x / cell].toInt() * amp / 128f * mid
-                            rr += nz
-                            gg += nz
-                            bb += nz
+                    if (gray) {
+                        for (x in 0 until w) {
+                            val p = px[base + x]
+                            val l = (((p shr 16) and 255) * 77 + ((p shr 8) and 255) * 150 + (p and 255) * 29) shr 8
+                            var v = v0[l]
+                            if (amp > 0f) v += noise[gy + colIdx[x]].toInt() * an * md[l]
+                            val i = v.coerceIn(0f, 255f).toInt()
+                            px[base + x] = (0xFF shl 24) or (i shl 16) or (i shl 8) or i
                         }
-                        val ri = rr.coerceIn(0f, 255f).toInt()
-                        val gi = gg.coerceIn(0f, 255f).toInt()
-                        val bi = bb.coerceIn(0f, 255f).toInt()
-                        px[base + x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+                    } else {
+                        for (x in 0 until w) {
+                            val p = px[base + x]
+                            val r = (p shr 16) and 255
+                            val g = (p shr 8) and 255
+                            val b2 = p and 255
+                            val l = (r * 77 + g * 150 + b2 * 29) shr 8
+                            var rr = (l + (r - l) * sat) * rGain + t
+                            var gg = (l + (g - l) * sat) * gGain + t
+                            var bb = (l + (b2 - l) * sat) * bGain + t
+                            if (amp > 0f) {
+                                val ll = 0.299f * rr + 0.587f * gg + 0.114f * bb
+                                val mid = (1f - abs(ll - 128f) / 170f).coerceIn(0.25f, 1f)
+                                val nz = noise[gy + colIdx[x]].toInt() * an * mid
+                                rr += nz
+                                gg += nz
+                                bb += nz
+                            }
+                            val ri = rr.coerceIn(0f, 255f).toInt()
+                            val gi = gg.coerceIn(0f, 255f).toInt()
+                            val bi = bb.coerceIn(0f, 255f).toInt()
+                            px[base + x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+                        }
                     }
                 }
-                synchronized(out) { out.setPixels(px, 0, w, 0, y0, w, n) }
+                synchronized(bmp) { bmp.setPixels(px, 0, w, 0, y0, w, n) }
             })
             start += n
         }
         for (f in jobs) f.get()
-        return out
     }
 
-    private fun save(bmp: Bitmap, seq: Int, color: Boolean) {
-        val prefix = if (color) "IMG_" else "MONO_"
-        val name = prefix + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".jpg"
+    private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+
+    private fun newImage(name: String): Uri {
         val cv = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/MonoCam")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+        return contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
             ?: throw IllegalStateException("MediaStore insert failed")
-        contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }
-        cv.clear()
+    }
+
+    private fun finishImage(uri: Uri) {
+        val cv = ContentValues()
         cv.put(MediaStore.Images.Media.IS_PENDING, 0)
         contentResolver.update(uri, cv, null, null)
+    }
+
+    private fun save(bmp: Bitmap, seq: Int, color: Boolean) {
+        val uri = newImage((if (color) "IMG_" else "MONO_") + stamp() + ".jpg")
+        try {
+            val os = contentResolver.openOutputStream(uri)
+                ?: throw IllegalStateException("could not open the gallery file")
+            BufferedOutputStream(os, 1 shl 16).use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }
+        } catch (t: Throwable) {
+            try {
+                contentResolver.delete(uri, null, null)
+            } catch (e: Exception) {
+            }
+            throw t
+        }
+        finishImage(uri)
         val small = Bitmap.createScaledBitmap(
             bmp, 160, (160f * bmp.height / bmp.width).toInt().coerceAtLeast(1), true
         )
@@ -1709,6 +1849,24 @@ class MainActivity : ComponentActivity() {
             // only replace the thumbnail if no newer shot has been taken since
             if (seq == seqCounter.get()) thumb.setImageBitmap(small)
         }
+    }
+
+    // safety net: keep the camera's own JPEG (with its rotation info) when processing fails
+    private fun saveOriginal(bytes: ByteArray) {
+        val uri = newImage("ORIG_" + stamp() + ".jpg")
+        try {
+            val os = contentResolver.openOutputStream(uri)
+                ?: throw IllegalStateException("could not open the gallery file")
+            os.use { it.write(bytes) }
+        } catch (t: Throwable) {
+            try {
+                contentResolver.delete(uri, null, null)
+            } catch (e: Exception) {
+            }
+            throw t
+        }
+        finishImage(uri)
+        runOnUiThread { toast("Saved the unprocessed original (processing failed)") }
     }
 }
 
